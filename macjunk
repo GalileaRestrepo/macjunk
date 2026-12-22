@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# macjunk — scan and clean unnecessary macOS files
+
+VERSION="1.0.0"
+
+GRN='\033[0;32m'; YLW='\033[1;33m'; RED='\033[0;31m'
+CYN='\033[0;36m'; BLD='\033[1m'; DIM='\033[2m'; RST='\033[0m'
+
+DRY=false; YES=false
+
+print_banner() {
+  printf "\n"
+  printf "${YLW}          _${RST}\n"
+  printf "${YLW}      ___|_|___${RST}\n"
+  printf "${YLW}     |_________|   ${RST} ${BLD}macjunk ${VERSION}${RST}\n"
+  printf "${YLW}        |     |    ${RST} ${DIM}macOS junk cleaner${RST}\n"
+  printf "${YLW}        |     |${RST}\n"
+  printf "${YLW}        |_____|${RST}\n"
+  printf "\n"
+}
+
+usage() {
+  print_banner
+  printf "${BLD}Usage:${RST} macjunk [options]\n\n"
+  printf "Options:\n"
+  printf "  -n, --dry-run   Show what would be deleted, without deleting\n"
+  printf "  -y, --yes       Auto-confirm all safe cleanups\n"
+  printf "  -h, --help      Show this help\n\n"
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    -n|--dry-run) DRY=true ;;
+    -y|--yes)     YES=true ;;
+    -h|--help)    usage; exit 0 ;;
+    *) printf "Unknown option: %s\n" "$arg"; usage; exit 1 ;;
+  esac
+done
+
+# ── Scan targets ──────────────────────────────────────────────────────────────
+# Format: "Label|path|safe"   safe=1 → auto-clean safe, safe=0 → needs review
+TARGETS=(
+  "App Caches|~/Library/Caches|1"
+  "User Logs|~/Library/Logs|1"
+  "Trash|~/.Trash|1"
+  "npm cache|~/.npm/_cacache|1"
+  "pip cache|~/Library/Caches/pip|1"
+  "Homebrew cache|~/Library/Caches/Homebrew|1"
+  "Yarn cache|~/Library/Caches/Yarn|1"
+  "pnpm store|~/.pnpm-store|1"
+  "Gradle cache|~/.gradle/caches|1"
+  "Cargo registry cache|~/.cargo/registry/cache|1"
+  "CocoaPods cache|~/Library/Caches/CocoaPods|1"
+  "Xcode DerivedData|~/Library/Developer/Xcode/DerivedData|1"
+  "iOS Simulator caches|~/Library/Developer/CoreSimulator/Caches|1"
+  "Claude vm_bundles|~/Library/Application Support/Claude/vm_bundles|1"
+  "VS Code ext cache|~/Library/Application Support/Code/CachedExtensionVSIXs|1"
+  "Cursor ext cache|~/Library/Application Support/Cursor/CachedExtensionVSIXs|1"
+  "Zoom cache|~/Library/Application Support/zoom.us/data/ZoomPhone|1"
+  "Xcode Archives|~/Library/Developer/Xcode/Archives|0"
+  "iOS Backups|~/Library/Application Support/MobileSync/Backup|0"
+  "Maven cache|~/.m2/repository|0"
+  "Docker VM data|~/Library/Containers/com.docker.docker/Data/vms|0"
+)
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+expand_path() { echo "${1/#\~/$HOME}"; }
+
+disk_kb() {
+  local p; p=$(expand_path "$1")
+  [[ -e "$p" ]] || { echo 0; return; }
+  du -sk "$p" 2>/dev/null | awk '{print $1}' || echo 0
+}
+
+disk_human() {
+  local p; p=$(expand_path "$1")
+  [[ -e "$p" ]] || { echo "-"; return; }
+  du -sh "$p" 2>/dev/null | awk '{print $1}' || echo "-"
+}
+
+kb_to_human() {
+  awk -v kb="$1" 'BEGIN {
+    if      (kb >= 1048576) printf "%.1f GB", kb/1048576
+    else if (kb >= 1024)    printf "%.1f MB", kb/1024
+    else                    printf "%d KB",   kb
+  }'
+}
+
+do_clean() {
+  local path; path=$(expand_path "$1")
+  local label="$2"; local size="$3"
+  if $DRY; then
+    printf "  ${DIM}[dry-run]${RST} would delete: %s\n" "$path"
+    return 0
+  fi
+  if rm -rf "$path" 2>/dev/null; then
+    printf "  ${GRN}✓${RST} %-32s %s freed\n" "$label" "$size"
+  else
+    printf "  ${RED}✗${RST} %-32s permission denied (try: sudo macjunk)\n" "$label"
+  fi
+}
+
+# ── Scan ──────────────────────────────────────────────────────────────────────
+print_banner
+printf "Scanning"
+
+declare -a lbl pth skb shm saf
+total_kb=0
+
+for entry in "${TARGETS[@]}"; do
+  printf "."
+  IFS='|' read -r label path safe <<< "$entry"
+  kb=$(disk_kb "$path")
+  if (( kb > 10 )); then   # ignore anything under 10 KB (empty dirs)
+    lbl+=("$label")
+    pth+=("$path")
+    skb+=("$kb")
+    shm+=("$(disk_human "$path")")
+    saf+=("$safe")
+    (( total_kb += kb )) || true
+  fi
+done
+
+printf " done.\n\n"
+
+n=${#lbl[@]}
+
+if (( n == 0 )); then
+  printf "${GRN}Nothing to clean — your Mac is already tidy!${RST}\n\n"
+  exit 0
+fi
+
+# Sort by size descending (bubble sort, fine for small N)
+for (( i=0; i<n-1; i++ )); do
+  for (( j=0; j<n-i-1; j++ )); do
+    if (( skb[j] < skb[j+1] )); then
+      for arr in lbl pth skb shm saf; do
+        eval "tmp=\${${arr}[$j]}"
+        eval "${arr}[$j]=\${${arr}[$((j+1))]}"
+        eval "${arr}[$((j+1))]=\$tmp"
+      done
+    fi
+  done
+done
+
+# ── Print table ───────────────────────────────────────────────────────────────
+printf "  ${BLD}%-4s  %-32s  %8s  %s${RST}\n" "#" "Category" "Size" "Safe?"
+printf "  %s\n" "──────────────────────────────────────────────────────"
+
+for (( i=0; i<n; i++ )); do
+  if [[ "${saf[$i]}" == "1" ]]; then
+    safe_tag="${GRN}✓ safe${RST}"
+  else
+    safe_tag="${YLW}⚠ review${RST}"
+  fi
+  printf "  ${DIM}%2d${RST}    %-32s  %8s  %b\n" \
+    "$((i+1))" "${lbl[$i]}" "${shm[$i]}" "$safe_tag"
+done
+
+printf "\n  ${BLD}Total recoverable: ~%s${RST}\n\n" "$(kb_to_human $total_kb)"
+
+# ── Menu ──────────────────────────────────────────────────────────────────────
+printf "What do you want to do?\n"
+printf "  ${CYN}a${RST}) Clean all safe items\n"
+printf "  ${CYN}p${RST}) Pick specific items by number\n"
+printf "  ${CYN}q${RST}) Quit\n\n"
+printf "%b" "${YLW}Choice: ${RST}"
+
+if $YES; then choice="a"; printf "a\n"; else read -r choice; fi
+
+echo
+
+case "$choice" in
+  a|A)
+    printf "Cleaning safe items...\n\n"
+    freed_kb=0
+    for (( i=0; i<n; i++ )); do
+      if [[ "${saf[$i]}" == "1" ]]; then
+        do_clean "${pth[$i]}" "${lbl[$i]}" "${shm[$i]}"
+        (( freed_kb += skb[i] )) || true
+      fi
+    done
+    printf "\n${GRN}Done! Freed approximately %s${RST}\n\n" "$(kb_to_human $freed_kb)"
+    ;;
+  p|P)
+    printf "Enter numbers to clean, space-separated (e.g. 1 3 5): "
+    read -r picks
+    freed_kb=0
+    for pick in $picks; do
+      if [[ "$pick" =~ ^[0-9]+$ ]]; then
+        idx=$(( pick - 1 ))
+        if (( idx >= 0 && idx < n )); then
+          do_clean "${pth[$idx]}" "${lbl[$idx]}" "${shm[$idx]}"
+          (( freed_kb += skb[idx] )) || true
+        else
+          printf "  ${RED}✗${RST} No item #%s\n" "$pick"
+        fi
+      fi
+    done
+    printf "\n${GRN}Done! Freed approximately %s${RST}\n\n" "$(kb_to_human $freed_kb)"
+    ;;
+  q|Q|*)
+    printf "Bye!\n\n"
+    ;;
+esac
